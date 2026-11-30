@@ -25,6 +25,7 @@ from omarchy_plugin_guard.baseline import load_baseline, save_baseline
 from omarchy_plugin_guard.confirm import confirm
 from omarchy_plugin_guard.gitops import (
     GitError,
+    OriginGone,
     clone,
     diff,
     fetch_origin,
@@ -455,6 +456,22 @@ def _review_and_maybe_apply(
             incoming = git_out(
                 path, "log", "--oneline", "--no-decorate", f"{old_sha}..{new_sha}"
             ).splitlines()
+    except OriginGone:
+        # Not a transient failure: the installed tree stays as it is and there
+        # is nothing to review until someone repoints origin or removes it.
+        clear_first_seen(plugin_id)
+        return PluginReport(
+            id=plugin_id,
+            status="origin_gone",
+            from_sha=old_sha,
+            origin=origin,
+            mode=mode,
+            error=(
+                f"upstream {origin or 'origin'} no longer exists (deleted, renamed or private); "
+                f"installed copy left at {old_sha[:8]}. Remove the plugin, or point origin "
+                "at its new home with `git -C <plugin> remote set-url origin <url>`."
+            ),
+        )
     except GitError as exc:
         return PluginReport(id=plugin_id, status="error", error=str(exc), mode=mode)
 
@@ -890,7 +907,10 @@ def _emit(reports: list[PluginReport], as_json: bool) -> int:
             _print_report(item)
     if any(item.status in {"error", "blocked"} for item in reports):
         return 1
-    if any(item.status in {"denied", "skipped"} or item.verdict == "deny" for item in reports):
+    if any(
+        item.status in {"denied", "skipped", "origin_gone"} or item.verdict == "deny"
+        for item in reports
+    ):
         return 2
     return 0
 
@@ -933,7 +953,8 @@ def summarize_for_notification(reports: list[PluginReport]) -> tuple[str, str, s
     human = [r.id for r in reports if r.status == "reviewed" and r.verdict == "needs-human"]
     denied = [r.id for r in reports if r.status == "denied" or r.verdict == "deny"]
     errors = [r.id for r in reports if r.status in {"error", "blocked"}]
-    if not any((applied, ready, human, denied, errors)):
+    gone = [r.id for r in reports if r.status == "origin_gone"]
+    if not any((applied, ready, human, denied, errors, gone)):
         return None
     lines: list[str] = []
     if applied:
@@ -946,7 +967,9 @@ def summarize_for_notification(reports: list[PluginReport]) -> tuple[str, str, s
         lines.append(f"DENIED: {', '.join(denied)}")
     if errors:
         lines.append(f"errors: {', '.join(errors)}")
-    total = len(applied) + len(ready) + len(human) + len(denied) + len(errors)
+    if gone:
+        lines.append(f"upstream gone: {', '.join(gone)}")
+    total = len(applied) + len(ready) + len(human) + len(denied) + len(errors) + len(gone)
     title = f"omarchy-plugin-guard: {total} plugin update{'s' if total != 1 else ''}"
     urgency = "critical" if denied or errors else "normal"
     return title, "\n".join(lines), urgency

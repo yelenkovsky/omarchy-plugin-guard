@@ -150,6 +150,46 @@ class CliTests(unittest.TestCase):
             self.assertEqual(payload["capabilities"]["command_lines"], [])
 
 
+class OriginGoneTests(unittest.TestCase):
+    def test_deleted_upstream_is_origin_gone_not_error(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            origin = root / "origin"
+            plugins = root / "plugins"
+            _init_origin(origin)
+            plugin = _clone_plugin(origin, plugins)
+            installed = _git(plugin, "rev-parse", "HEAD")
+            subprocess.run(["rm", "-rf", str(origin)], check=True)
+
+            code, payload = _run_json(plugins, root / "state", "update", "demo.clock", "--skip-agent")
+            result = payload["results"][0]
+            self.assertEqual(code, 2)
+            self.assertEqual(result["status"], "origin_gone")
+            self.assertEqual(result["from_sha"], installed)
+            self.assertIn("no longer exists", result["error"])
+            self.assertEqual(_git(plugin, "rev-parse", "HEAD"), installed)
+
+    def test_github_repository_not_found_is_origin_gone(self) -> None:
+        message = (
+            "git fetch: remote: Repository not found.\n"
+            "fatal: repository 'https://github.com/x/y.git/' not found"
+        )
+        with (
+            mock.patch.object(gitops, "git", side_effect=gitops.GitError(message)),
+            self.assertRaises(gitops.OriginGone),
+        ):
+            gitops.fetch_origin(Path("/nonexistent"))
+
+    def test_network_failure_stays_a_plain_error(self) -> None:
+        message = "git fetch: fatal: unable to access 'https://github.com/x/y.git/': Could not resolve host"
+        with (
+            mock.patch.object(gitops, "git", side_effect=gitops.GitError(message)),
+            self.assertRaises(gitops.GitError) as ctx,
+        ):
+            gitops.fetch_origin(Path("/nonexistent"))
+        self.assertNotIsInstance(ctx.exception, gitops.OriginGone)
+
+
 class DirtyTreeUpdateTests(unittest.TestCase):
     def test_dirty_tree_is_up_to_date_when_origin_has_no_new_commit(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -484,6 +524,16 @@ class NotificationTests(unittest.TestCase):
         self.assertIn("DENIED: d", body)
         self.assertIn("errors: e", body)
         self.assertEqual(urgency, "critical")
+
+    def test_gone_upstream_is_reported_without_critical_urgency(self) -> None:
+        reports = [
+            PluginReport(id="a", status="up_to_date"),
+            PluginReport(id="omaplug", status="origin_gone", error="gone"),
+        ]
+        title, body, urgency = summarize_for_notification(reports)
+        self.assertIn("1 plugin update", title)
+        self.assertIn("upstream gone: omaplug", body)
+        self.assertEqual(urgency, "normal")
 
 
 class HumanGateTests(unittest.TestCase):

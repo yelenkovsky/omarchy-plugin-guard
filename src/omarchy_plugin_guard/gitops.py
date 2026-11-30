@@ -9,6 +9,17 @@ class GitError(RuntimeError):
     pass
 
 
+class OriginGone(GitError):
+    """origin answered, but the repository is not there: deleted, renamed
+    without a redirect, or made private. Retrying will not help."""
+
+
+_GONE_MARKERS = (
+    "repository not found",
+    "does not appear to be a git repository",
+)
+
+
 def _env() -> dict[str, str]:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -72,15 +83,20 @@ def fetch_origin(repo: Path) -> str:
     fetch can find nothing, or their result. --no-write-fetch-head keeps us from
     doing the same to them.
     """
-    git(
-        repo,
-        "fetch",
-        "--quiet",
-        "--no-write-fetch-head",
-        "origin",
-        f"+HEAD:{INCOMING_REF}",
-        timeout=45,
-    )
+    try:
+        git(
+            repo,
+            "fetch",
+            "--quiet",
+            "--no-write-fetch-head",
+            "origin",
+            f"+HEAD:{INCOMING_REF}",
+            timeout=45,
+        )
+    except GitError as exc:
+        if any(marker in str(exc).lower() for marker in _GONE_MARKERS):
+            raise OriginGone(str(exc)) from exc
+        raise
     return rev_parse(repo, INCOMING_REF)
 
 

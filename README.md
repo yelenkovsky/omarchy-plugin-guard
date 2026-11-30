@@ -110,7 +110,7 @@ omarchy-plugin-guard update [id] [--dry-run] [--yes] [--force] [--auto] [--soak-
 omarchy-plugin-guard add <git-url> [--enable] [--dry-run] [--force]
 ```
 
-Exit codes: `0` ok / up to date / applied / deferred, `1` hard error or agent error, `2` denied or skipped.
+Exit codes: `0` ok / up to date / applied / deferred, `1` hard error or agent error, `2` denied, skipped, or `origin_gone` (the plugin's upstream repository was deleted, renamed or made private; the installed copy is left alone).
 
 Environment:
 
