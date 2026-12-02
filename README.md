@@ -10,7 +10,7 @@ flowchart TD
 
   verdict -->|allow| confirm["prompt, --yes, or --auto policy"]
   verdict -->|needs-human| human["print reasons, then y/n<br/>--yes and --auto do not skip this"]
-  verdict -->|deny| stop["do not merge<br/>--force does not override"]
+  verdict -->|deny| stop["do not merge<br/>only --allow-sha overrides"]
   verdict -->|agent error| retry["status error<br/>retry next run"]
 
   confirm -->|yes| merge["git merge --ff-only<br/>reviewed SHA only"]
@@ -33,7 +33,7 @@ This is a command-line tool, not an Omarchy bar plugin. Install it with pip, the
 4. **Verdict** — four outcomes:
    - **ALLOW** — clean delta, agent agreed, no new capabilities. Confirm, `--yes`, or the `--auto` policy.
    - **NEEDS HUMAN** — new Process/network/binary, a changed command line, first install, truncated diff, denied agent tool calls, or the agent is unsure. Prints **NEEDS HUMAN REVIEW** and the reasons, then asks accept or deny. `--yes` and `--auto` will not skip this; `--force` will.
-   - **DENY** — pipe-to-shell, credential-path hits, or agent deny. Pipe-to-shell and `eval` inside a test path (`tests/`, `*.test.js`, …) are notes instead: the flag still counts, so a new one is **NEEDS HUMAN**. `eval(` in Rust, Go or C/C++ source is not matched at all (those languages have no runtime eval); new native source is its own **NEEDS HUMAN** flag. Prints **DENIED — will not apply**. Never merges. `--force` does not override.
+   - **DENY** — pipe-to-shell, credential-path hits, or agent deny. Pipe-to-shell and `eval` inside a test path (`tests/`, `*.test.js`, …) are notes instead: the flag still counts, so a new one is **NEEDS HUMAN**. `eval(` in Rust, Go or C/C++ source is not matched at all (those languages have no runtime eval); new native source is its own **NEEDS HUMAN** flag. Prints **DENIED — will not apply** and the reasons. `--yes` and `--force` do not override. If you have read the change yourself, `update <id> --allow-sha <sha>` applies that one commit (the banner prints the exact command).
    - **ERROR** — the agent could not run (not logged in, timeout, outage). Nothing is applied and nothing is recorded as a judgement; the next run retries.
 5. **Merge** — fast-forward the reviewed SHA, then `omarchy plugin validate`. A later commit that landed on GitHub during the review is not pulled in.
 
@@ -65,7 +65,7 @@ omarchy-plugin-guard update
 omarchy-plugin-guard add https://github.com/example/omarchy-weather.git --enable
 ```
 
-`--yes` auto-confirms **allow** only. `--force` also applies **needs-human**. Nothing applies a **deny**.
+`--yes` auto-confirms **allow** only. `--force` also applies **needs-human**. Only `--allow-sha <sha>` applies a **deny**, and only for the commit it names: give at least 12 hex characters of the incoming SHA. If upstream pushes again before you run it, the SHA no longer matches, nothing is applied and the guard says so. The audit log records the event with `"override": "allow-sha"`. `--allow-sha` cannot be combined with `--auto` or `--dry-run`.
 
 **Upgrading from 0.1:** run `baseline --write` once. Older baselines have no command signatures, and until they are refreshed every update to a plugin that runs commands is reported as needs-human with the reason `baseline:no command signatures recorded`.
 
@@ -106,7 +106,7 @@ Delete that file to return to review-only.
 omarchy-plugin-guard status
 omarchy-plugin-guard baseline --write
 omarchy-plugin-guard review [--json] [--notify] [--model m]
-omarchy-plugin-guard update [id] [--dry-run] [--yes] [--force] [--auto] [--soak-days n] [--max-diff-lines n] [--skip-agent] [--notify] [--json]
+omarchy-plugin-guard update [id] [--dry-run] [--yes] [--force] [--allow-sha sha] [--auto] [--soak-days n] [--max-diff-lines n] [--skip-agent] [--notify] [--json]
 omarchy-plugin-guard add <git-url> [--enable] [--dry-run] [--force]
 ```
 

@@ -467,6 +467,76 @@ class AutoApplyTests(unittest.TestCase):
             self.assertTrue(any(item.startswith("command:") for item in result["expansion"]))
 
 
+class AllowShaTests(unittest.TestCase):
+    """--allow-sha applies one named commit after a deny, and nothing else."""
+
+    DENIED_QML = 'Item { property string k: "~/.ssh/id_rsa" }\n'
+
+    def _denied_update(self, root: Path) -> tuple[Path, Path, Path, str, str]:
+        origin = root / "origin"
+        plugins = root / "plugins"
+        state = root / "state"
+        _init_origin(origin)
+        plugin = _clone_plugin(origin, plugins)
+        _run(plugins, state, "baseline", "demo.clock")
+        installed = _git(plugin, "rev-parse", "HEAD")
+        incoming = _push_upstream(origin, self.DENIED_QML)
+        return plugin, plugins, state, installed, incoming
+
+    def test_deny_without_override_is_not_applied_and_names_the_override(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            plugin, plugins, state, installed, incoming = self._denied_update(Path(raw))
+            with mock.patch.object(cli, "run_agent_review", _fake_agent("allow")), _no_omarchy():
+                code, _, err = _run(plugins, state, "update", "demo.clock", "--yes", "--force")
+            self.assertEqual(code, 2)
+            self.assertEqual(_git(plugin, "rev-parse", "HEAD"), installed)
+            self.assertIn("Why it was denied:", err)
+            self.assertIn(f"update demo.clock --allow-sha {incoming[:12]}", err)
+
+    def test_matching_allow_sha_applies_the_denied_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            plugin, plugins, state, _, incoming = self._denied_update(Path(raw))
+            with mock.patch.object(cli, "run_agent_review", _fake_agent("allow")), _no_omarchy():
+                code, payload = _run_json(
+                    plugins, state, "update", "demo.clock", "--allow-sha", incoming[:12].upper()
+                )
+            result = payload["results"][0]
+            self.assertEqual(code, 0)
+            self.assertEqual(result["status"], "applied")
+            self.assertEqual(result["verdict"], "deny")
+            self.assertEqual(result["override"], "allow-sha")
+            self.assertEqual(_git(plugin, "rev-parse", "HEAD"), incoming)
+            last = json.loads((state / "audit.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(last["event"], "applied")
+            self.assertEqual(last["override"], "allow-sha")
+            stored = json.loads((state / "baselines" / "demo.clock.json").read_text(encoding="utf-8"))
+            self.assertEqual(stored["commit"], incoming)
+
+    def test_allow_sha_for_another_commit_does_not_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            plugin, plugins, state, installed, _ = self._denied_update(Path(raw))
+            with mock.patch.object(cli, "run_agent_review", _fake_agent("allow")), _no_omarchy():
+                code, _, err = _run(plugins, state, "update", "demo.clock", "--allow-sha", "0" * 12)
+            self.assertEqual(code, 2)
+            self.assertEqual(_git(plugin, "rev-parse", "HEAD"), installed)
+            self.assertIn("matched no incoming commit", err)
+
+    def test_allow_sha_must_be_long_hex_and_not_auto(self) -> None:
+        for argv in (
+            ["update", "--allow-sha", "30975a6"],
+            ["update", "--allow-sha", "z" * 12],
+            ["update", "--auto", "--allow-sha", "a" * 12],
+            ["update", "--dry-run", "--allow-sha", "a" * 12],
+        ):
+            with (
+                self.subTest(argv=argv),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                main(argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+
 class LockTests(unittest.TestCase):
     def test_second_run_is_refused_while_locked(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -588,6 +658,8 @@ class HumanGateTests(unittest.TestCase):
         )
         text = format_human_gate(report, action="update")
         self.assertIn("DENIED — will not apply", text)
-        self.assertIn("Why a human has to decide:", text)
+        self.assertIn("Why it was denied:", text)
+        self.assertNotIn("Why a human has to decide:", text)
+        self.assertIn("update evil.plugin --allow-sha def456", text)
         self.assertIn("pipe_to_shell", text)
         self.assertIn("This update is blocked. It will not be applied.", text)

@@ -61,6 +61,8 @@ from omarchy_plugin_guard.verdict import combine_verdict
 
 PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 DIFF_LIMIT = 80_000
+# Short enough to copy from the deny banner, long enough not to match by chance.
+MIN_ALLOW_SHA = 12
 
 # Files and directories that an agent harness might treat as instructions.
 # They are renamed inside the review snapshot so they stay plain data.
@@ -85,6 +87,7 @@ EPILOG = """Examples:
   omarchy-plugin-guard update
   omarchy-plugin-guard update stappmus.activity-monitor
   omarchy-plugin-guard update --auto --notify
+  omarchy-plugin-guard update acme.weather --allow-sha 1a2b3c4d5e6f
   omarchy-plugin-guard add https://github.com/acme/omarchy-weather.git
   omarchy-plugin-guard update --json --dry-run
 """
@@ -108,6 +111,7 @@ class PluginReport:
     policy: list[str] | None = None
     first_seen_at: str | None = None
     mode: str | None = None
+    override: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -151,6 +155,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Apply a needs-human verdict without prompting (never overrides deny)",
     )
     update.add_argument(
+        "--allow-sha",
+        dest="allow_shas",
+        action="append",
+        default=[],
+        type=_sha_prefix,
+        metavar="SHA",
+        help=(
+            "Apply this exact incoming commit (12+ hex chars of its SHA) whatever the verdict, "
+            "including deny. For an update you have read yourself; repeatable."
+        ),
+    )
+    update.add_argument(
         "--auto",
         action="store_true",
         help=(
@@ -186,6 +202,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "auto", False) and getattr(args, "force", False):
         parser.error("--auto and --force cannot be combined")
+    if getattr(args, "auto", False) and getattr(args, "allow_shas", None):
+        parser.error("--auto and --allow-sha cannot be combined")
+    if getattr(args, "dry_run", False) and getattr(args, "allow_shas", None):
+        parser.error("--dry-run and --allow-sha cannot be combined")
     try:
         if args.cmd in LOCKED_COMMANDS:
             with run_lock():
@@ -197,6 +217,15 @@ def main(argv: list[str] | None = None) -> int:
     except (GitError, ApplyError, ReviewError) as exc:
         print(f"omarchy-plugin-guard: {exc}", file=sys.stderr)
         return 1
+
+
+def _sha_prefix(value: str) -> str:
+    sha = value.strip().lower()
+    if not MIN_ALLOW_SHA <= len(sha) <= 40 or any(c not in "0123456789abcdef" for c in sha):
+        raise argparse.ArgumentTypeError(
+            f"expected {MIN_ALLOW_SHA} to 40 hex characters of a commit SHA, got {value!r}"
+        )
+    return sha
 
 
 def _add_review_flags(parser: argparse.ArgumentParser) -> None:
@@ -282,6 +311,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     args.yes = False
     args.force = False
     args.auto = False
+    args.allow_shas = []
     args.dry_run = True
     return cmd_update(args)
 
@@ -293,6 +323,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             soak_days=getattr(args, "soak_days", None),
             max_diff_lines=getattr(args, "max_diff_lines", None),
         )
+    allow_shas: list[str] = list(getattr(args, "allow_shas", None) or [])
     reports: list[PluginReport] = []
     for path in _selected_plugins(args.ids):
         reports.append(
@@ -304,8 +335,16 @@ def cmd_update(args: argparse.Namespace) -> int:
                 force=getattr(args, "force", False),
                 policy=policy,
                 model=getattr(args, "model", None),
+                allow_shas=allow_shas,
             )
         )
+    for sha in allow_shas:
+        if not any(item.to_sha.startswith(sha) for item in reports):
+            print(
+                f"omarchy-plugin-guard: --allow-sha {sha} matched no incoming commit; "
+                "nothing was applied for it (upstream may have moved on — review again)",
+                file=sys.stderr,
+            )
     code = _emit(reports, args.json)
     if getattr(args, "notify", False):
         _notify(reports)
@@ -440,6 +479,7 @@ def _review_and_maybe_apply(
     force: bool,
     policy: AutoPolicy | None = None,
     model: str | None = None,
+    allow_shas: list[str] | None = None,
 ) -> PluginReport:
     plugin_id = path.name
     if not is_git_plugin(path):
@@ -601,13 +641,18 @@ def _review_and_maybe_apply(
     if dry_run:
         _audit(report)
         return report
-    if combined.verdict == "deny":
+    allowed = any(new_sha.startswith(sha) for sha in (allow_shas or []))
+    if allowed and combined.verdict != "allow":
+        # The user named this exact commit after reading it. Upstream moving on
+        # gives a different SHA, so the override never carries to unreviewed code.
+        report.override = "allow-sha"
+        _print_human_gate(report, action="update")
+    elif combined.verdict == "deny":
         _print_human_gate(report, action="update")
         report.status = "denied"
         _audit(report)
         return report
-
-    if policy is not None:
+    elif policy is not None:
         if combined.verdict != "allow":
             _print_human_gate(report, action="update")
             _audit(report)
@@ -627,7 +672,9 @@ def _review_and_maybe_apply(
             report.policy = decision.reasons
             _audit(report)
             return report
-    elif not _should_apply(report, assume_yes=assume_yes, force=force, action="update"):
+    elif not allowed and not _should_apply(
+        report, assume_yes=assume_yes, force=force, action="update"
+    ):
         report.status = "skipped"
         _audit(report)
         return report
@@ -771,12 +818,30 @@ def sanitize_snapshot(root: Path) -> list[str]:
 def format_human_gate(report: PluginReport, *, action: str) -> str:
     """Text shown before accept/deny. Kept as a pure string so tests can lock the wording."""
     verb = "Install" if action == "install" else "Update"
+    overridden = report.override == "allow-sha"
     if report.verdict == "deny":
-        title = "DENIED — will not apply"
-        closing = "This update is blocked. It will not be applied."
+        title = (
+            "DENIED — applying because --allow-sha names this commit"
+            if overridden
+            else "DENIED — will not apply"
+        )
+        heading = "Why it was denied:"
+        if overridden:
+            closing = "Applying this exact commit because you named it with --allow-sha."
+        else:
+            closing = f"This {action} is blocked. It will not be applied."
+            if action == "update" and report.to_sha and report.id:
+                closing += (
+                    "\nIf you have read the change yourself and accept it, apply this exact commit with:"
+                    f"\n  omarchy-plugin-guard update {report.id} --allow-sha {report.to_sha[:12]}"
+                )
     else:
         title = "NEEDS HUMAN REVIEW"
-        closing = f"{verb} only if you accept the risk."
+        heading = "Why a human has to decide:"
+        if overridden:
+            closing = "Applying this exact commit because you named it with --allow-sha."
+        else:
+            closing = f"{verb} only if you accept the risk."
     lines = [
         "",
         "=" * 60,
@@ -790,7 +855,7 @@ def format_human_gate(report: PluginReport, *, action: str) -> str:
     if report.origin:
         lines.append(f"origin: {report.origin}")
     lines.append("")
-    lines.append("Why a human has to decide:")
+    lines.append(heading)
     reasons = list(report.reasons or [])
     if not reasons:
         reasons = ["review did not produce a specific reason"]
@@ -893,6 +958,7 @@ def _audit(report: PluginReport) -> None:
         "agent": agent_summary or None,
         "blocks": blocks or None,
         "error": report.error,
+        "override": report.override,
     }
     append_audit({key: value for key, value in event.items() if value is not None})
 
@@ -908,7 +974,8 @@ def _emit(reports: list[PluginReport], as_json: bool) -> int:
     if any(item.status in {"error", "blocked"} for item in reports):
         return 1
     if any(
-        item.status in {"denied", "skipped", "origin_gone"} or item.verdict == "deny"
+        item.status in {"denied", "skipped", "origin_gone"}
+        or (item.verdict == "deny" and item.status != "applied")
         for item in reports
     ):
         return 2
@@ -921,6 +988,8 @@ def _print_report(item: PluginReport) -> None:
         head += f" ({item.verdict})"
     if item.from_sha and item.to_sha and item.from_sha != item.to_sha:
         head += f" {item.from_sha[:8]} -> {item.to_sha[:8]}"
+    if item.override:
+        head += f" [override: {item.override}]"
     print(head)
     if item.error:
         prefix = "  error: " if item.status == "error" else "  "
@@ -951,7 +1020,9 @@ def summarize_for_notification(reports: list[PluginReport]) -> tuple[str, str, s
     applied = [r.id for r in reports if r.status == "applied"]
     ready = [r.id for r in reports if r.status in {"reviewed", "deferred"} and r.verdict == "allow"]
     human = [r.id for r in reports if r.status == "reviewed" and r.verdict == "needs-human"]
-    denied = [r.id for r in reports if r.status == "denied" or r.verdict == "deny"]
+    denied = [
+        r.id for r in reports if r.status == "denied" or (r.verdict == "deny" and r.status != "applied")
+    ]
     errors = [r.id for r in reports if r.status in {"error", "blocked"}]
     gone = [r.id for r in reports if r.status == "origin_gone"]
     if not any((applied, ready, human, denied, errors, gone)):
